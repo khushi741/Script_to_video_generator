@@ -1,7 +1,7 @@
-import React, { useState, useRef } from 'react';
-import { Sparkles, FileText, Upload, Globe, Users, Loader2 } from 'lucide-react';
-import { GenerateRequest } from '../types';
-import { uploadPdf } from '../api';
+import React, { useState, useRef, useEffect } from 'react';
+import { Sparkles, FileText, Upload, Globe, Users, Loader2, UserCheck } from 'lucide-react';
+import { AvatarItem, GenerateRequest } from '../types';
+import { fetchAvatars, getAvatarImageUrl, uploadPdf } from '../api';
 
 interface InputSectionProps {
   onGenerate: (req: GenerateRequest) => void;
@@ -31,7 +31,19 @@ export const InputSection: React.FC<InputSectionProps> = ({ onGenerate, isGenera
   const [isUploading, setIsUploading] = useState(false);
   const [language, setLanguage] = useState<'en' | 'hi'>('en');
   const [audience, setAudience] = useState('Class 10 students');
+  const [avatarId, setAvatarId] = useState('aria');
+  const [avatars, setAvatars] = useState<AvatarItem[]>([
+    { id: 'aria', name: 'Dr. Aria', role: 'STEM Educator', tagline: 'Clear academic explanations', accent: '#38BDF8', voice_en: 'en-US-AriaNeural', voice_hi: 'hi-IN-SwaraNeural', image_url: getAvatarImageUrl('aria') },
+    { id: 'atlas', name: 'Prof. Atlas', role: 'Physics & CS', tagline: 'Intuitive visual models', accent: '#F59E0B', voice_en: 'en-US-ChristopherNeural', voice_hi: 'hi-IN-MadhurNeural', image_url: getAvatarImageUrl('atlas') },
+    { id: 'nova', name: 'Prof. Nova', role: 'Tech & Math Tutor', tagline: 'Crisp concept walkthroughs', accent: '#A855F7', voice_en: 'en-GB-SoniaNeural', voice_hi: 'hi-IN-SwaraNeural', image_url: getAvatarImageUrl('nova') },
+  ]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    fetchAvatars().then((list) => {
+      if (list.length > 0) setAvatars(list);
+    });
+  }, []);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -61,16 +73,19 @@ export const InputSection: React.FC<InputSectionProps> = ({ onGenerate, isGenera
       pdf_filename: activeTab === 'pdf' ? (pdfFilename || undefined) : undefined,
       language,
       target_audience: audience,
+      avatar_id: avatarId,
     });
   };
 
   return (
-    <div className="studio-card">
-      <h2 className="card-title">
-        <Sparkles className="text-sky-400" size={20} />
-        Generate New Explainer Video
-      </h2>
-      <p className="card-desc">Provide your lecture notes, textbook excerpt, or topic to automatically synthesize an animation.</p>
+    <div className="glass-card">
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', marginBottom: '0.25rem' }}>
+        <Sparkles size={19} style={{ color: 'var(--accent-cyan)' }} />
+        <h2 style={{ fontSize: '1.18rem', fontWeight: 700 }}>Generate New Explainer Video</h2>
+      </div>
+      <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginBottom: '1.4rem' }}>
+        Provide your lecture notes, textbook excerpt, or topic to automatically synthesize an animation.
+      </p>
 
       <form onSubmit={handleSubmit}>
         {/* Topic Input */}
@@ -123,7 +138,12 @@ export const InputSection: React.FC<InputSectionProps> = ({ onGenerate, isGenera
         {/* Text Area */}
         {activeTab === 'text' && (
           <div className="form-group">
-            <label className="form-label">Source Notes & Explanations</label>
+            <label className="form-label">
+              <span>Source Notes & Explanations</span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                {inputText.trim() ? inputText.trim().split(/\s+/).length : 0} words
+              </span>
+            </label>
             <textarea
               className="form-textarea"
               value={inputText}
@@ -148,7 +168,7 @@ export const InputSection: React.FC<InputSectionProps> = ({ onGenerate, isGenera
               className="dropzone"
               onClick={() => fileInputRef.current?.click()}
             >
-              <Upload className="dropzone-icon" />
+              <Upload size={34} style={{ color: 'var(--accent-cyan)', marginBottom: '0.65rem' }} />
               <p style={{ fontWeight: 600, marginBottom: '0.2rem' }}>
                 {isUploading ? 'Uploading & Extracting PDF...' : (pdfFilename ? `Selected: ${pdfFilename}` : 'Click to Upload Chapter PDF')}
               </p>
@@ -156,6 +176,38 @@ export const InputSection: React.FC<InputSectionProps> = ({ onGenerate, isGenera
             </div>
           </div>
         )}
+
+        {/* Instructor Avatar Picker */}
+        <div className="form-group">
+          <label className="form-label">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+              <UserCheck size={14} /> Choose Instructor Avatar (Thumbnail & Video Teacher)
+            </span>
+          </label>
+          <div className="avatar-picker-grid">
+            {avatars.map((av) => {
+              const selected = avatarId === av.id;
+              return (
+                <button
+                  key={av.id}
+                  type="button"
+                  disabled={isGenerating}
+                  className={`avatar-option-card ${selected ? 'selected' : ''}`}
+                  onClick={() => setAvatarId(av.id)}
+                >
+                  <img
+                    src={av.image_url || getAvatarImageUrl(av.id)}
+                    alt={av.name}
+                    className="avatar-thumb-circle"
+                    style={{ borderColor: selected ? av.accent : undefined }}
+                  />
+                  <div style={{ fontSize: '0.82rem', fontWeight: 700 }}>{av.name}</div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{av.role}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         {/* Settings Grid (Language & Audience) */}
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1.5rem' }}>
@@ -192,7 +244,8 @@ export const InputSection: React.FC<InputSectionProps> = ({ onGenerate, isGenera
         {/* Action Button */}
         <button
           type="submit"
-          className="btn-primary"
+          className="btn-gradient"
+          style={{ width: '100%', padding: '0.9rem 1.5rem', fontSize: '0.95rem' }}
           disabled={isGenerating || isUploading}
         >
           {isGenerating ? (

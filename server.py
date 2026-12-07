@@ -12,6 +12,7 @@ import json
 import sqlite3
 import threading
 import time
+import yaml
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from src.pipeline import VideoGenerationPipeline
+from src.avatars import list_avatars, get_avatar, generate_video_thumbnail
 from core.logger import setup_logger
 
 logger = setup_logger("fastapi_server")
@@ -98,6 +100,8 @@ class JobStore:
                         "message": row["message"],
                         "result": json.loads(row["result"]) if row["result"] else None,
                         "error": row["error"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
                     }
             finally:
                 conn.close()
@@ -112,6 +116,8 @@ class JobStore:
             "message": "Initializing pipeline...",
             "result": None,
             "error": None,
+            "created_at": now,
+            "updated_at": now,
         }
         with self._lock:
             self._cache[job_id] = job_data
@@ -205,12 +211,49 @@ class JobStore:
                         "message": row["message"],
                         "result": json.loads(row["result"]) if row["result"] else None,
                         "error": row["error"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
                     }
                     self._cache[job_id] = job
                     return job
             finally:
                 conn.close()
         return None
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                cursor = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100")
+                jobs = []
+                for row in cursor.fetchall():
+                    job = {
+                        "job_id": row["job_id"],
+                        "topic": row["topic"],
+                        "status": row["status"],
+                        "progress": row["progress"],
+                        "message": row["message"],
+                        "result": json.loads(row["result"]) if row["result"] else None,
+                        "error": row["error"],
+                        "created_at": row["created_at"],
+                        "updated_at": row["updated_at"],
+                    }
+                    self._cache[row["job_id"]] = job
+                    jobs.append(job)
+                return jobs
+            finally:
+                conn.close()
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock:
+            self._cache.pop(job_id, None)
+            conn = self._get_connection()
+            try:
+                cur = conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
 
 
 # Initialize persistent job storage in storage/jobs.db
@@ -224,11 +267,12 @@ class GenerateRequest(BaseModel):
     pdf_filename: Optional[str] = None
     language: str = "en"
     target_audience: str = "Class 10 students"
+    avatar_id: str = "aria"
 
 
 def _run_pipeline_background(job_id: str, req: GenerateRequest, pdf_path: Optional[str]):
     """Executes the pipeline in a background thread while updating the job status."""
-    logger.info(f"Starting background job {job_id} for topic: '{req.topic}'")
+    logger.info(f"Starting background job {job_id} for topic: '{req.topic}' (avatar: {req.avatar_id})")
 
     def progress_callback(msg: str, percent: float):
         job_store.update_progress(job_id, percent, msg)
@@ -241,6 +285,7 @@ def _run_pipeline_background(job_id: str, req: GenerateRequest, pdf_path: Option
             pdf_path=pdf_path,
             language=req.language,
             target_audience=req.target_audience,
+            avatar_id=req.avatar_id,
             progress_callback=progress_callback,
         )
         job_store.complete_job(job_id, res)
@@ -274,6 +319,7 @@ def health_check():
     ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
     try:
         r = requests.get(f"{ollama_host}/api/tags", timeout=3)
+        r = requests.get(f"{ollama_host}/api/tags", timeout=8)
         ollama_available = (r.status_code == 200)
     except Exception:
         pass
@@ -418,6 +464,264 @@ def get_quality_report(identifier: str):
     raise HTTPException(status_code=404, detail="Report not ready or not found.")
 
 
+@app.get("/api/jobs")
+def list_all_jobs():
+    """Returns all persistent jobs plus any standalone CLI-rendered MP4s in storage/output."""
+    jobs = job_store.list_jobs()
+    known_videos = set()
+    for j in jobs:
+        res = j.get("result") or {}
+        if res.get("video_path"):
+            known_videos.add(Path(res["video_path"]).name)
+
+    output_dir = Path(__file__).resolve().parent / "storage" / "output"
+    eval_dir = Path(__file__).resolve().parent / "storage" / "eval"
+    if output_dir.exists():
+        for mp4 in sorted(output_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
+            if mp4.name in known_videos:
+                continue
+            # Extract run_<ts> session id if present
+            stem = mp4.stem
+            session_id = stem
+            if "_run_" in stem:
+                session_id = "run_" + stem.split("_run_")[-1]
+            script_candidate = output_dir / f"{session_id}_script.json"
+            report_data = None
+            report_path = ""
+            for rc in eval_dir.glob(f"*{session_id}*.json"):
+                try:
+                    with open(rc, "r", encoding="utf-8") as f:
+                        report_data = json.load(f)
+                    report_path = str(rc)
+                    break
+                except Exception:
+                    pass
+
+            topic = (report_data or {}).get("topic") or stem.replace(f"_{session_id}", "").replace("_", " ").strip() or mp4.stem
+            mtime = mp4.stat().st_mtime
+            jobs.append({
+                "job_id": session_id,
+                "topic": topic,
+                "status": "completed",
+                "progress": 1.0,
+                "message": "Video generation complete!",
+                "created_at": mtime,
+                "updated_at": mtime,
+                "error": None,
+                "result": {
+                    "status": "success",
+                    "session_id": session_id,
+                    "topic": topic,
+                    "video_path": str(mp4),
+                    "script_path": str(script_candidate) if script_candidate.exists() else "",
+                    "quality_report_path": report_path,
+                    "quality_report": report_data,
+                    "duration_seconds": 0,
+                },
+            })
+
+    jobs.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+    return {"jobs": jobs}
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job_entry(job_id: str):
+    """Deletes a job from history."""
+    deleted = job_store.delete_job(job_id)
+    if not deleted:
+        # Also allow removing standalone CLI output mp4 by session_id
+        output_dir = Path(__file__).resolve().parent / "storage" / "output"
+        for mp4 in output_dir.glob(f"*{job_id}*.mp4"):
+            mp4.unlink(missing_ok=True)
+            deleted = True
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return {"status": "deleted", "job_id": job_id}
+
+
+@app.get("/api/script/{identifier}")
+def get_generated_script(identifier: str):
+    """Returns the generated VideoScript JSON by job_id or session_id."""
+    job = job_store.get_job(identifier)
+    script_path = None
+    if job and job.get("result") and job["result"].get("script_path"):
+        p = Path(job["result"]["script_path"])
+        if p.exists():
+            script_path = p
+
+    if not script_path:
+        for j in job_store._cache.values():
+            res = j.get("result") or {}
+            if res.get("session_id") == identifier and res.get("script_path"):
+                p = Path(res["script_path"])
+                if p.exists():
+                    script_path = p
+                    break
+
+    if not script_path:
+        output_dir = Path(__file__).resolve().parent / "storage" / "output"
+        candidate = output_dir / f"{identifier}_script.json"
+        if candidate.exists():
+            script_path = candidate
+        else:
+            matches = list(output_dir.glob(f"*{identifier}*_script.json"))
+            if matches:
+                script_path = matches[0]
+
+    if not script_path or not script_path.exists():
+        raise HTTPException(status_code=404, detail="Script JSON not found.")
+
+    with open(script_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+class ConfigUpdateRequest(BaseModel):
+    llm_model: Optional[str] = None
+    timeout_seconds: Optional[int] = None
+    tts_voice_en: Optional[str] = None
+    tts_voice_hi: Optional[str] = None
+    subtitles_enabled: Optional[bool] = None
+    quality_flag: Optional[str] = None
+
+
+@app.get("/api/avatars")
+def get_available_avatars():
+    """Returns all available AI instructor avatars."""
+    return {"avatars": list_avatars()}
+
+
+@app.get("/api/avatars/{avatar_id}/image")
+def get_avatar_image(avatar_id: str):
+    """Serves the instructor avatar portrait PNG."""
+    meta = get_avatar(avatar_id)
+    img_path = Path(meta["image_path"])
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="Avatar image not found.")
+    return FileResponse(path=str(img_path), media_type="image/png")
+
+
+@app.api_route("/api/thumbnail/{identifier}", methods=["GET", "HEAD"])
+def get_video_thumbnail(identifier: str):
+    """Serves (or generates on demand) the studio thumbnail with instructor avatar."""
+    job = job_store.get_job(identifier)
+    res = (job or {}).get("result") or {}
+    if not res:
+        for j in job_store._cache.values():
+            jr = j.get("result") or {}
+            if jr.get("session_id") == identifier:
+                job = j
+                res = jr
+                break
+
+    thumb_path = Path(res["thumbnail_path"]) if res.get("thumbnail_path") else None
+    if thumb_path and thumb_path.exists():
+        return FileResponse(path=str(thumb_path), media_type="image/png")
+
+    output_dir = Path(__file__).resolve().parent / "storage" / "output"
+    session_id = res.get("session_id") or identifier
+    candidate = output_dir / f"{session_id}_thumb.png"
+    if candidate.exists():
+        return FileResponse(path=str(candidate), media_type="image/png")
+
+    # Auto-generate thumbnail on the fly for older renders
+    topic = (job or {}).get("topic") or res.get("topic") or identifier.replace("_", " ")
+    qr = res.get("quality_report") or {}
+    avatar_id = res.get("avatar_id") or "aria"
+    scenes_count = qr.get("total_scenes") or 4
+    language = qr.get("language") or "en"
+    generate_video_thumbnail(
+        topic=topic,
+        output_png=candidate,
+        avatar_id=avatar_id,
+        scenes_count=scenes_count,
+        language=language,
+    )
+    return FileResponse(path=str(candidate), media_type="image/png")
+
+
+@app.get("/api/config")
+def get_runtime_config():
+    """Returns runtime pipeline configuration, installed Ollama models, and storage usage."""
+    import requests
+
+    cfg_path = Path(__file__).resolve().parent / "config.yaml"
+    cfg: Dict[str, Any] = {}
+    if cfg_path.exists():
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+
+    ollama_host = os.getenv("OLLAMA_HOST", cfg.get("llm", {}).get("host", "http://localhost:11434"))
+    installed_models: List[Dict[str, Any]] = []
+    try:
+        r = requests.get(f"{ollama_host}/api/tags", timeout=5)
+        if r.status_code == 200:
+            installed_models = [
+                {
+                    "name": m.get("name"),
+                    "size_gb": round((m.get("size") or 0) / (1024 ** 3), 2),
+                }
+                for m in r.json().get("models", [])
+            ]
+    except Exception:
+        pass
+
+    storage_root = Path(__file__).resolve().parent / "storage"
+    total_bytes = 0
+    temp_files = 0
+    output_videos = 0
+    if storage_root.exists():
+        for p in storage_root.rglob("*"):
+            if p.is_file():
+                total_bytes += p.stat().st_size
+                if p.parent.name in ("audio", "scenes", "subtitles"):
+                    temp_files += 1
+                elif p.parent.name == "output" and p.suffix.lower() == ".mp4":
+                    output_videos += 1
+
+    return {
+        "config": cfg,
+        "installed_models": installed_models,
+        "storage": {
+            "total_mb": round(total_bytes / (1024 ** 2), 2),
+            "temp_files": temp_files,
+            "output_videos": output_videos,
+        },
+    }
+
+
+@app.post("/api/config")
+def update_runtime_config(update: ConfigUpdateRequest):
+    """Persists editable pipeline settings to config.yaml."""
+    cfg_path = Path(__file__).resolve().parent / "config.yaml"
+    cfg: Dict[str, Any] = {}
+    if cfg_path.exists():
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+
+    cfg.setdefault("llm", {})
+    cfg.setdefault("tts", {}).setdefault("voices", {})
+    cfg.setdefault("subtitles", {})
+    cfg.setdefault("animation", {})
+
+    if update.llm_model:
+        cfg["llm"]["model"] = update.llm_model.strip()
+    if update.timeout_seconds is not None and update.timeout_seconds >= 30:
+        cfg["llm"]["timeout_seconds"] = int(update.timeout_seconds)
+    if update.tts_voice_en:
+        cfg["tts"]["voices"]["en"] = update.tts_voice_en.strip()
+    if update.tts_voice_hi:
+        cfg["tts"]["voices"]["hi"] = update.tts_voice_hi.strip()
+    if update.subtitles_enabled is not None:
+        cfg["subtitles"]["enabled"] = bool(update.subtitles_enabled)
+    if update.quality_flag in ("-ql", "-qm", "-qh"):
+        cfg["animation"]["quality_flag"] = update.quality_flag
+
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+
+    return {"status": "saved", "config": cfg}
+
+
 @app.post("/api/cleanup")
 def cleanup_storage(max_age_hours: int = 48):
     """Cleans up temporary audio, scenes, and subtitles older than max_age_hours."""
@@ -454,7 +758,10 @@ if dist_dir.exists():
         target_file = dist_dir / full_path
         if full_path and target_file.is_file():
             return FileResponse(target_file)
-        return FileResponse(dist_dir / "index.html")
+        return FileResponse(
+            dist_dir / "index.html",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
 
 if __name__ == "__main__":

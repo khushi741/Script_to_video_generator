@@ -16,6 +16,7 @@ from src.script_generator import ScriptGenerator
 from src.tts import TTSEngine
 from src.sync import SyncEngine
 from src.assemble import VideoAssembler
+from src.avatars import get_avatar, generate_video_thumbnail
 from src.quality import QualityAuditor
 from core.logger import setup_logger
 
@@ -51,6 +52,7 @@ class VideoGenerationPipeline:
         pdf_path: Optional[str] = None,
         language: str = "en",
         target_audience: str = "Class 10 students",
+        avatar_id: str = "aria",
         progress_callback: Optional[Callable[[str, float], None]] = None,
     ) -> Dict[str, Any]:
         """
@@ -106,6 +108,9 @@ class VideoGenerationPipeline:
 
         step_pct_budget = 0.55 / max(1, total_scenes)
 
+        avatar_meta = get_avatar(avatar_id)
+        avatar_voice = avatar_meta["voice_hi"] if language == "hi" else avatar_meta["voice_en"]
+
         for i, scene in enumerate(script.scenes, start=1):
             curr_pct = 0.25 + (i - 1) * step_pct_budget
             update_progress(f"Stage 3-5/7: Processing Scene {i}/{total_scenes}: '{scene.title}'...", curr_pct)
@@ -116,6 +121,7 @@ class VideoGenerationPipeline:
                 text=scene.narration,
                 output_path=scene_audio_path,
                 language=language,
+                voice=avatar_voice,
             )
 
             # 4. Faster-Whisper Subtitles & Timing
@@ -126,12 +132,15 @@ class VideoGenerationPipeline:
                 logger.warning(f"Subtitle generation failed for Scene {i}: {str(e)}")
                 scene_srt_path = None
 
-            # 5. Visual Generation (Manim)
+            # 5. Visual Generation (Manim or Teaching-Avatar Fallback)
             scene_raw_mp4, render_success, render_msg = self.assembler.render_scene(
                 scene=scene,
                 target_duration=audio_duration,
                 output_dir=self.scenes_dir / session_id,
                 scene_index=i,
+                avatar_id=avatar_meta["id"],
+                srt_path=scene_srt_path,
+                audio_path=scene_audio_path,
             )
 
             # 6. Mux Audio + Video + Subtitles
@@ -180,12 +189,26 @@ class VideoGenerationPipeline:
         )
 
         total_runtime = round(time.time() - start_time, 2)
+        thumbnail_path = self.output_dir / f"{session_id}_thumb.png"
+        try:
+            generate_video_thumbnail(
+                topic=topic,
+                output_png=thumbnail_path,
+                avatar_id=avatar_meta["id"],
+                scenes_count=total_scenes,
+                language=language,
+            )
+        except Exception as thumb_err:
+            logger.warning(f"Thumbnail generation skipped: {thumb_err}")
+
         update_progress(f"Done! Explainer video ready in {total_runtime}s.", 1.0)
 
         return {
             "status": "success",
             "session_id": session_id,
             "topic": topic,
+            "avatar_id": avatar_meta["id"],
+            "thumbnail_path": str(thumbnail_path) if thumbnail_path.exists() else "",
             "video_path": str(final_video_path),
             "script_path": str(script_path),
             "quality_report_path": str(eval_report_path),

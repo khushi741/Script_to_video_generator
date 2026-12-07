@@ -20,10 +20,10 @@ export const ProgressTracker: React.FC<ProgressTrackerProps> = ({ status }) => {
   const currentPct = Math.round(status.progress * 100);
 
   return (
-    <div className="studio-card progress-card">
-      <div className="progress-header">
+    <div className="glass-card">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.88rem', fontWeight: 600 }}>
         <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-          <Loader2 className="animate-spin text-sky-400" size={16} />
+          <Loader2 className="animate-spin" size={16} style={{ color: 'var(--accent-cyan)' }} />
           <span>{status.message}</span>
         </span>
         <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>

@@ -1,37 +1,74 @@
-import React, { useState, useEffect } from 'react';
-import { Header } from './components/Header';
-import { InputSection } from './components/InputSection';
-import { ProgressTracker } from './components/ProgressTracker';
-import { VideoPlayer } from './components/VideoPlayer';
-import { QualityReportModal } from './components/QualityReportModal';
+import React, { useState, useEffect, useCallback } from 'react';
+import { StudioShell } from './components/StudioShell';
+import { OverviewPage } from './pages/OverviewPage';
+import { StudioPage } from './pages/StudioPage';
+import { LibraryPage } from './pages/LibraryPage';
+import { WatchPage } from './pages/WatchPage';
+import { AnalyticsPage } from './pages/AnalyticsPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { GenerateRequest, JobStatus, JobResult, SystemHealth } from './types';
-import { checkSystemHealth, startVideoGeneration, fetchJobStatus } from './api';
-import { PlayCircle, ShieldCheck, Film, Sparkles, CheckCircle2 } from 'lucide-react';
+import {
+  checkSystemHealth,
+  startVideoGeneration,
+  fetchJobStatus,
+  fetchAllJobs,
+} from './api';
+import { RouterProvider, useRouter } from './router';
 
-export const App: React.FC = () => {
+const AppWorkspace: React.FC = () => {
+  const { route, navigate } = useRouter();
   const [health, setHealth] = useState<SystemHealth>({
     status: 'checking',
     ffmpeg_installed: false,
     ollama_running: false,
   });
 
+  const [jobs, setJobs] = useState<JobStatus[]>([]);
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [result, setResult] = useState<JobResult | null>(null);
-  const [showReportModal, setShowReportModal] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // Check initial backend health
-  useEffect(() => {
-    checkSystemHealth().then(setHealth);
-    const interval = setInterval(() => {
-      checkSystemHealth().then(setHealth);
-    }, 15000);
-    return () => clearInterval(interval);
+  const loadJobs = useCallback(async () => {
+    try {
+      const list = await fetchAllJobs();
+      setJobs(list);
+    } catch {
+      // Keep previous list on transient error
+    }
   }, []);
 
-  // Poll job status during generation
+  // Poll backend health with quick transient retry
+  useEffect(() => {
+    let active = true;
+    const refreshHealth = async () => {
+      const next = await checkSystemHealth();
+      if (!active) return;
+      if (next.status === 'offline') {
+        setTimeout(async () => {
+          const retry = await checkSystemHealth();
+          if (active) setHealth(retry);
+        }, 1500);
+      } else {
+        setHealth(next);
+      }
+    };
+    refreshHealth();
+    loadJobs();
+
+    const interval = setInterval(() => {
+      refreshHealth();
+      loadJobs();
+    }, 10000);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [loadJobs]);
+
+  // Poll active generation job status
   useEffect(() => {
     if (!isGenerating || !currentJobId) return;
 
@@ -43,21 +80,23 @@ export const App: React.FC = () => {
         if (status.status === 'completed') {
           setIsGenerating(false);
           if (status.result) {
-            setResult(status.result);
+            setResult({ ...status.result, job_id: status.job_id });
           }
+          loadJobs();
           clearInterval(pollInterval);
         } else if (status.status === 'failed') {
           setIsGenerating(false);
           setErrorBanner(status.error || 'Video generation failed.');
+          loadJobs();
           clearInterval(pollInterval);
         }
-      } catch (err: any) {
+      } catch (err) {
         console.error('Polling error:', err);
       }
     }, 1800);
 
     return () => clearInterval(pollInterval);
-  }, [isGenerating, currentJobId]);
+  }, [isGenerating, currentJobId, loadJobs]);
 
   const handleStartGeneration = async (req: GenerateRequest) => {
     setErrorBanner(null);
@@ -73,123 +112,45 @@ export const App: React.FC = () => {
         progress: 0.05,
         message: 'Initializing local AI pipeline...',
       });
+      navigate('/studio');
+      loadJobs();
     } catch (err: any) {
       setIsGenerating(false);
       setErrorBanner(err.message || 'Failed to start pipeline');
     }
   };
 
+  const activeRenderCount = jobs.filter((j) => j.status === 'running').length + (isGenerating ? 0 : 0);
+
   return (
-    <div className="app-container">
-      <Header health={health} />
-
-      {errorBanner && (
-        <div style={{
-          backgroundColor: 'rgba(244, 63, 94, 0.15)',
-          border: '1px solid var(--accent-rose)',
-          borderRadius: 'var(--radius-md)',
-          padding: '1rem 1.25rem',
-          marginBottom: '2rem',
-          color: '#FECDD3',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-        }}>
-          <div>
-            <strong>Error: </strong> {errorBanner}
-            <div style={{ fontSize: '0.82rem', marginTop: '0.2rem', color: '#FDA4AF' }}>
-              Ensure Ollama is running (`ollama serve`) and FFmpeg is in your system PATH.
-            </div>
-          </div>
-          <button
-            onClick={() => setErrorBanner(null)}
-            style={{ background: 'transparent', border: 'none', color: '#FECDD3', cursor: 'pointer', fontWeight: 'bold' }}
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
-      <main className="studio-grid">
-        {/* Left Column: Input Form */}
-        <section>
-          <InputSection
-            onGenerate={handleStartGeneration}
-            isGenerating={isGenerating}
-          />
-        </section>
-
-        {/* Right Column: Progress / Video Player / Preview */}
-        <section>
-          {isGenerating && jobStatus && (
-            <ProgressTracker status={jobStatus} />
-          )}
-
-          {result && (
-            <VideoPlayer
-              result={result}
-              onOpenReport={() => setShowReportModal(true)}
-            />
-          )}
-
-          {!isGenerating && !result && (
-            <div className="studio-card" style={{ textAlign: 'center', padding: '3.5rem 2rem' }}>
-              <div style={{
-                width: '64px',
-                height: '64px',
-                margin: '0 auto 1.5rem',
-                borderRadius: '50%',
-                background: 'rgba(56, 189, 248, 0.1)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: 'var(--accent-cyan)',
-              }}>
-                <PlayCircle size={36} />
-              </div>
-
-              <h3 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '0.5rem' }}>
-                Video Preview & Playback Studio
-              </h3>
-              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', maxWidth: '420px', margin: '0 auto 1.5rem' }}>
-                Enter your topic or upload a chapter PDF on the left. The local AI will script, voice, animate, and stitch your video automatically.
-              </p>
-
-              <div style={{
-                display: 'inline-flex',
-                flexDirection: 'column',
-                gap: '0.5rem',
-                textAlign: 'left',
-                background: 'var(--bg-card-subtle)',
-                padding: '1rem 1.25rem',
-                borderRadius: 'var(--radius-md)',
-                fontSize: '0.82rem',
-                color: 'var(--text-secondary)'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <CheckCircle2 size={15} className="text-emerald-400" /> 100% Free & Open Source (No API Keys)
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <CheckCircle2 size={15} className="text-emerald-400" /> Runs on standard laptops (8–16 GB RAM)
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <CheckCircle2 size={15} className="text-emerald-400" /> Burned-in subtitles & multi-scene Manim animations
-                </div>
-              </div>
-            </div>
-          )}
-        </section>
-      </main>
-
-      {/* Quality Report Modal */}
-      {showReportModal && result && (
-        <QualityReportModal
-          report={result.quality_report}
-          onClose={() => setShowReportModal(false)}
+    <StudioShell
+      health={health}
+      totalJobs={jobs.length}
+      activeRenderCount={activeRenderCount}
+    >
+      {route.page === 'overview' && <OverviewPage health={health} jobs={jobs} />}
+      {route.page === 'studio' && (
+        <StudioPage
+          onGenerate={handleStartGeneration}
+          isGenerating={isGenerating}
+          jobStatus={jobStatus}
+          result={result}
+          errorBanner={errorBanner}
+          onDismissError={() => setErrorBanner(null)}
         />
       )}
-    </div>
+      {route.page === 'library' && <LibraryPage jobs={jobs} onRefreshJobs={loadJobs} />}
+      {route.page === 'watch' && <WatchPage id={route.id} jobs={jobs} />}
+      {route.page === 'analytics' && <AnalyticsPage jobs={jobs} />}
+      {route.page === 'settings' && <SettingsPage health={health} />}
+    </StudioShell>
   );
 };
+
+export const App: React.FC = () => (
+  <RouterProvider>
+    <AppWorkspace />
+  </RouterProvider>
+);
 
 export default App;

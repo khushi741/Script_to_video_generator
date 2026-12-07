@@ -13,6 +13,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import yaml
 
 from src.schemas import SceneScript
+from src.pillow_renderer import render_scene_with_pillow
 from core.logger import setup_logger
 
 logger = setup_logger("assemble")
@@ -70,6 +71,9 @@ class VideoAssembler:
         target_duration: float,
         output_dir: Path,
         scene_index: int,
+        avatar_id: str = "aria",
+        srt_path: Optional[Path] = None,
+        audio_path: Optional[Path] = None,
     ) -> Tuple[Path, bool, str]:
         """
         Renders a single scene using its designated Manim template.
@@ -89,12 +93,32 @@ class VideoAssembler:
         success, message = self._execute_manim(runner_script, "GeneratedScene", scene_mp4)
 
         if not success:
-            logger.warning(f"Scene {scene_index} primary template failed: {message}. Triggering FallbackScene...")
-            # Fallback execution
-            fallback_script = output_dir / f"fallback_runner_{scene_index}.py"
-            self._write_fallback_script(scene, target_duration, fallback_script)
-            fb_success, fb_message = self._execute_manim(fallback_script, "SafeFallbackScene", scene_mp4)
-            return scene_mp4, fb_success, f"Used fallback: {fb_message}"
+            logger.warning(f"Scene {scene_index} primary template failed: {message}")
+            # Skip Manim FallbackScene if Manim executable/runtime itself is blocked or missing
+            lower_msg = message.lower()
+            manim_env_blocked = any(
+                token in lower_msg
+                for token in ("application control", "winerror 4551", "not found", "manimpango", "execution blocked")
+            )
+            if not manim_env_blocked:
+                logger.warning(f"Scene {scene_index} triggering Manim FallbackScene...")
+                fallback_script = output_dir / f"fallback_runner_{scene_index}.py"
+                self._write_fallback_script(scene, target_duration, fallback_script)
+                fb_success, fb_message = self._execute_manim(fallback_script, "SafeFallbackScene", scene_mp4)
+                if fb_success:
+                    return scene_mp4, True, f"Used fallback: {fb_message}"
+
+            logger.warning(f"Scene {scene_index} using Pillow+FFmpeg visual fallback renderer...")
+            pil_success, pil_message = render_scene_with_pillow(
+                scene=scene,
+                target_duration=target_duration,
+                output_mp4=scene_mp4,
+                ffmpeg_bin=self.get_ffmpeg_binary(),
+                avatar_id=avatar_id,
+                srt_path=srt_path,
+                audio_path=audio_path,
+            )
+            return scene_mp4, pil_success, pil_message
 
         return scene_mp4, True, "Render successful"
 
@@ -177,6 +201,8 @@ class SafeFallbackScene(FallbackScene):
             return False, "Manim binary not found during execution."
         except subprocess.TimeoutExpired:
             return False, "Manim render timed out after 300 seconds."
+        except OSError as e:
+            return False, f"Manim execution blocked or failed: {e}"
 
         if result.returncode != 0:
             return False, result.stderr[-500:]

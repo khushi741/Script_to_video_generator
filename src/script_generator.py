@@ -207,6 +207,8 @@ class ScriptGenerator:
 
             except (json.JSONDecodeError, ValueError) as err:
                 logger.warning(f"Attempt {attempt} validation failed: {str(err)}")
+            except (json.JSONDecodeError, ValueError, requests.RequestException, RuntimeError) as err:
+                logger.warning(f"Attempt {attempt} failed: {str(err)}")
                 feedback = f"Error parsing or validating JSON: {str(err)}\nEnsure valid JSON without unescaped quotes."
 
         # If all retries fail, construct a robust fallback script
@@ -222,8 +224,10 @@ class ScriptGenerator:
             "system": SYSTEM_PROMPT,
             "stream": False,
             "format": "json",
+            "keep_alive": self.config.get("llm", {}).get("keep_alive", "30m"),
             "options": {
                 "temperature": self.config.get("llm", {}).get("temperature", 0.2),
+                "num_predict": 1400,
             },
         }
 
